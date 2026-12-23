@@ -208,7 +208,7 @@ protected:
 private:
     bool handleWheel(QObject *watched, QWheelEvent *event);
     bool handlePress(QObject *watched, QEvent *event);
-    ScrollHost *findHost(QObject *watched, Qt::Orientation axis) const;
+    ScrollHost *findHost(QObject *watched, Qt::Orientation axis, int delta) const;
 
     std::vector<ScrollHost *> m_hosts;
     bool m_gestureActive = false;
@@ -263,6 +263,9 @@ public:
     }
 
     bool isPointerInArea(QObject *watched, QEvent *event) const {
+        if (!m_area || !m_area->isVisible())
+            return false;
+
         QPointF pos;
         if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick) {
             pos = static_cast<QMouseEvent *>(event)->position();
@@ -271,35 +274,83 @@ public:
             if (touch->points().isEmpty())
                 return false;
             pos = touch->points().at(0).position();
+        } else if (event->type() == QEvent::Wheel) {
+            pos = static_cast<QWheelEvent *>(event)->position();
         } else {
             return false;
         }
 
-        if (auto *item = qobject_cast<QQuickItem *>(watched))
+        QQuickWindow *eventWindow = nullptr;
+        if (auto *item = qobject_cast<QQuickItem *>(watched)) {
+            eventWindow = item->window();
             pos = item->mapToScene(pos);
-        else if (!qobject_cast<QQuickWindow *>(watched))
+        } else if (auto *win = qobject_cast<QQuickWindow *>(watched)) {
+            eventWindow = win;
+        } else {
+            return false;
+        }
+
+        if (!eventWindow || eventWindow != m_area->window())
             return false;
 
         return m_area->contains(m_area->mapFromScene(pos));
     }
 
-    bool canScroll(Qt::Orientation axis) {
-        if (!allows(axis))
+    bool canScroll(Qt::Orientation axis, int delta = 0) {
+        if (!allows(axis) || !m_area || !m_area->isVisible())
             return false;
         updateBounds(axis);
-        return axisState(axis).maxOffset > axisState(axis).minOffset + 1.0;
+        const AxisState &s = axisState(axis);
+        if (s.maxOffset <= s.minOffset + 1.0)
+            return false;
+        const double current = value(axis);
+        if (delta < 0)
+            return current < s.maxOffset - 0.5;
+        if (delta > 0)
+            return current > s.minOffset + 0.5;
+        return true;
+    }
+
+    void stopCoasting() {
+        m_endTimer.stop();
+        bool was_active = false;
+        for (int i = 0; i < 2; ++i) {
+            AxisState *s = &m_states[i];
+            if (press(s)) {
+                was_active = true;
+                applyOffset(i == 0 ? Qt::Vertical : Qt::Horizontal);
+            }
+            s->gestureActive = false;
+            s->samples.clear();
+        }
+        if (was_active) {
+            cancelFlick();
+            m_timer.stop();
+        }
+    }
+
+    void cancelGestureAndCoast() {
+        stopCoasting();
+        m_states[0].memoryV = 0.0;
+        m_states[1].memoryV = 0.0;
     }
 
     bool handlePress() {
+        m_endTimer.stop();
         bool handled = false;
         for (int i = 0; i < 2; ++i) {
-            if (press(&m_states[i]))
+            AxisState *s = &m_states[i];
+            const bool was_active = press(s);
+            s->gestureActive = false;
+            s->samples.clear();
+            s->memoryV = 0.0;
+            if (was_active) {
                 handled = true;
+                applyOffset(i == 0 ? Qt::Vertical : Qt::Horizontal);
+            }
         }
         if (handled) {
             cancelFlick();
-            applyOffset(Qt::Vertical);
-            applyOffset(Qt::Horizontal);
             m_timer.stop();
         }
         return handled;
@@ -310,9 +361,8 @@ public:
         AxisState *s = &axisState(axis);
 
         if (event->phase() == Qt::ScrollMomentum) {
-            finishGesture(axis);
-            event->accept();
-            return true;
+            cancelGestureAndCoast();
+            return false;
         }
 
         const QPoint pixel = event->pixelDelta();
@@ -390,6 +440,7 @@ private:
     }
 
     void beginGesture(Qt::Orientation axis) {
+        m_endTimer.stop();
         AxisState *s = &axisState(axis);
         s->offset = value(axis);
         cancelFlick();
@@ -428,8 +479,8 @@ private:
                 m_lastApplied[i] = current;
             } else {
                 tick(s, dt_s);
+                applyOffset(axis);
             }
-            applyOffset(axis);
         }
         if (!isAnimating(&m_states[0]) && !isAnimating(&m_states[1]))
             m_timer.stop();
@@ -498,18 +549,81 @@ int axisDelta(const QPoint &pixel, const QPoint &angle, Qt::Orientation axis) {
     return (axis == Qt::Horizontal ? angle.x() : angle.y()) / 8;
 }
 
+QQuickWindow *watchedWindow(QObject *watched) {
+    if (auto *item = qobject_cast<QQuickItem *>(watched))
+        return item->window();
+    return qobject_cast<QQuickWindow *>(watched);
+}
+
+int axisDirection(const QPoint &pixel, const QPoint &angle, Qt::Orientation axis) {
+    const int p = axis == Qt::Horizontal ? pixel.x() : pixel.y();
+    if (p != 0)
+        return p;
+    return axis == Qt::Horizontal ? angle.x() : angle.y();
+}
+
 bool ScrollDispatcher::handleWheel(QObject *watched, QWheelEvent *event) {
     // Ctrl+wheel is reserved for zoom handlers inside the view.
     if (event->modifiers() & Qt::ControlModifier)
         return false;
 
+    const Qt::ScrollPhase phase = event->phase();
     const QPoint pixel = event->pixelDelta();
     const QPoint angle = event->angleDelta();
     const int dx = std::abs(axisDelta(pixel, angle, Qt::Horizontal));
     const int dy = std::abs(axisDelta(pixel, angle, Qt::Vertical));
     const qint64 now = static_cast<qint64>(m_clock.nsecsElapsed() / 1000000);
-    const bool end = event->phase() == Qt::ScrollEnd || event->phase() == Qt::ScrollMomentum;
+    QQuickWindow *eventWin = watchedWindow(watched);
+
+    if (m_gestureHost) {
+        const bool alive = std::find(m_hosts.begin(), m_hosts.end(), m_gestureHost) != m_hosts.end();
+        if (!alive || !m_gestureHost->m_area || !m_gestureHost->m_area->isVisible()
+            || (eventWin && m_gestureHost->m_area->window() != eventWin)) {
+            m_gestureHost = nullptr;
+            m_gestureActive = false;
+        }
+    }
+
+    // Platform already supplies OS momentum (e.g. macOS): clear any pending
+    // gesture or custom coast and leave the event for Qt to handle natively.
+    if (phase == Qt::ScrollMomentum) {
+        if (m_gestureHost)
+            m_gestureHost->cancelGestureAndCoast();
+        for (auto *host : m_hosts) {
+            if (host->isInArea(watched) || host->isPointerInArea(watched, event))
+                host->cancelGestureAndCoast();
+        }
+        m_gestureActive = false;
+        m_gestureHost = nullptr;
+        return false;
+    }
+
+    const bool is_discrete = phase == Qt::NoScrollPhase && pixel.isNull()
+        && !angle.isNull() && (angle.x() % 120 == 0) && (angle.y() % 120 == 0);
+    if (is_discrete) {
+        m_gestureActive = false;
+        m_gestureHost = nullptr;
+        const Qt::Orientation axis = dx > dy ? Qt::Horizontal : Qt::Vertical;
+        const int dir = axisDirection(pixel, angle, axis);
+        if (ScrollHost *host = findHost(watched, axis, dir))
+            return host->handleWheel(event, axis);
+        return false;
+    }
+
+    const bool end = phase == Qt::ScrollEnd;
     const bool had_gesture = m_gestureActive;
+
+    // A zero-delta ScrollBegin arrives as fingers first touch the pad: stop any
+    // running coast right away, even before there is a delta to pick an axis.
+    if (phase == Qt::ScrollBegin && dx == 0 && dy == 0) {
+        for (auto *host : m_hosts) {
+            if (host->isInArea(watched) || host->isPointerInArea(watched, event))
+                host->stopCoasting();
+        }
+        m_gestureActive = false;
+        m_gestureHost = nullptr;
+        return false;
+    }
 
     Qt::Orientation axis;
     if (dx == 0 && dy == 0) {
@@ -517,8 +631,10 @@ bool ScrollDispatcher::handleWheel(QObject *watched, QWheelEvent *event) {
             return false;
         axis = m_gestureAxis;
     } else {
-        const bool new_gesture = !m_gestureActive || event->phase() == Qt::ScrollBegin
-            || (event->phase() == Qt::NoScrollPhase && now - m_lastWheelMs > 120);
+        const bool lost_pointer = phase == Qt::NoScrollPhase && m_gestureHost
+            && !m_gestureHost->isInArea(watched) && !m_gestureHost->isPointerInArea(watched, event);
+        const bool new_gesture = !m_gestureActive || phase == Qt::ScrollBegin || lost_pointer
+            || (phase == Qt::NoScrollPhase && now - m_lastWheelMs > 120);
         if (new_gesture) {
             m_gestureAxis = dx > dy ? Qt::Horizontal : Qt::Vertical;
             m_gestureHost = nullptr;
@@ -533,8 +649,7 @@ bool ScrollDispatcher::handleWheel(QObject *watched, QWheelEvent *event) {
     // Qt Quick's delivery agent may send a zero-delta ScrollEnd straight to
     // the window instead of the item that received the gesture.
     if (dx == 0 && dy == 0) {
-        if (end && had_gesture && m_gestureHost
-            && std::find(m_hosts.begin(), m_hosts.end(), m_gestureHost) != m_hosts.end()) {
+        if (end && had_gesture && m_gestureHost) {
             const bool handled = m_gestureHost->handleWheel(event, axis);
             m_gestureHost = nullptr;
             return handled;
@@ -543,7 +658,7 @@ bool ScrollDispatcher::handleWheel(QObject *watched, QWheelEvent *event) {
     }
 
     if (!m_gestureHost || !m_gestureHost->allows(axis))
-        m_gestureHost = findHost(watched, axis);
+        m_gestureHost = findHost(watched, axis, axisDirection(pixel, angle, axis));
     if (m_gestureHost)
         return m_gestureHost->handleWheel(event, axis);
     return false;
@@ -553,6 +668,10 @@ bool ScrollDispatcher::handlePress(QObject *watched, QEvent *event) {
     bool handled = false;
     for (auto *host : m_hosts) {
         if (host->isInArea(watched) || host->isPointerInArea(watched, event)) {
+            if (host == m_gestureHost) {
+                m_gestureHost = nullptr;
+                m_gestureActive = false;
+            }
             if (host->handlePress())
                 handled = true;
         }
@@ -569,15 +688,16 @@ int itemDepth(QQuickItem *item) {
     return depth;
 }
 
-ScrollHost *ScrollDispatcher::findHost(QObject *watched, Qt::Orientation axis) const {
+ScrollHost *ScrollDispatcher::findHost(QObject *watched, Qt::Orientation axis, int delta) const {
     ScrollHost *best = nullptr;
     bool bestCanScroll = false;
     for (auto *host : m_hosts) {
-        if (!host->allows(axis) || !host->isInArea(watched))
+        if (!host->allows(axis) || !host->m_area || !host->m_area->isVisible() || !host->isInArea(watched))
             continue;
-        const bool canScroll = host->canScroll(axis);
-        // Prefer the innermost host that can actually scroll on this axis, so
-        // horizontal gestures over a vertical list still reach the columns.
+        const bool canScroll = host->canScroll(axis, delta);
+        // Prefer the innermost host that can actually scroll on this axis and
+        // direction, so horizontal gestures over a vertical list reach the
+        // columns and vertical gestures at a list edge reach an outer dialog.
         if (!best || (canScroll && !bestCanScroll)
             || (canScroll == bestCanScroll && itemDepth(host->m_area) > itemDepth(best->m_area))) {
             best = host;
